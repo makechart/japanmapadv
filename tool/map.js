@@ -1,0 +1,229 @@
+#!/usr/bin/env node
+// 由国土数値情報 行政区域 N03 ( tool/fetch.js 下載, 已有就不重抓 ) 產生地圖檔 ( topojson, 已投影成平面座標 ):
+//
+//   node --max-old-space-size=8192 tool/map.js
+//
+//   src/map/nation.json            全國: objects.prefecture ( 都道府縣 ) / objects.city ( 市區町村, 政令市整個一塊 )
+//   src/map/prefecture/<代碼>.json  各都道府縣: objects.city ( 市區町村 ) / objects.ward ( 政令市的區 )
+//   src/map/index.json             都道府縣清單, 圖表用它解析 level 與比對名稱
+//
+// 只用 N03 的市區町村 ( 政令市是區 ) 形狀, 依代碼合成 ( mapshaper dissolve2 ) 後先簡化一次; 政令市與都道府縣由它合成
+// ( topojson mergeArcs ), 上下層共用 arc, 界線才對得上. 代碼是 5 碼的全国地方公共団体コード ( 不含檢查碼 ):
+//  - 政令市: 代碼取它的區裡最小的, 個位捨去 ( 横浜市 14100, 川崎市 14130 )
+//  - 沒有區的市區町村: 各都道府縣圖的下層是它自己 ( 代碼 <代碼>00 )
+//  - 所属未定地 ( 填海地等 ): 代碼 <都道府縣>000, 跟一般的市區町村一樣畫
+// 選用的地區 ( 圖表的 region 設定, 預設不畫 ), properties.extra 標明. 界線依實際控制:
+//  - northern: 北方領土 ( 色丹村、泊村、留夜別村、留別村、紗那村、蘂取村 ). 北海道底下的市區町村
+//  - takeshima: 竹島 ( N03 的隠岐の島町含它, 拆出來 ). 自成一塊, properties.attach 是開啟時併進的單位
+//    ( 全國圖: 島根県 / 隠岐の島町; 島根県圖: 隠岐の島町 / 隠岐の島町 )
+const fs = require('fs');
+const path = require('path');
+const mapshaper = require('mapshaper');
+const { topology } = require('topojson-server');
+const { mergeArcs, quantize, feature } = require('topojson-client');
+const { presimplify, simplify, filter, filterAttachedWeight } = require('topojson-simplify');
+const fetch = require('./fetch');
+
+const out = path.join(__dirname, '..', 'src', 'map');
+// 簡化門檻: 寬 1000 的畫面上, 小於這個面積 ( 平方單位 ) 的轉折點拿掉 ( 同 chinamapadv )
+const MIN_AREA = 0.05;
+const QUANT = 1e5;
+const R = 6371.0088;
+const NORTHERN = ['01695', '01696', '01697', '01698', '01699', '01700'];
+const TAKESHIMA = { name: '竹島', kana: 'たけしま', en: 'Takeshima', extra: 'takeshima' };
+const OKINOSHIMA = '32528';
+// 都道府縣的英文名 ( 代碼順 )
+const PREF_EN = [
+  'Hokkaido', 'Aomori', 'Iwate', 'Miyagi', 'Akita', 'Yamagata', 'Fukushima', 'Ibaraki', 'Tochigi', 'Gunma', 'Saitama', 'Chiba',
+  'Tokyo', 'Kanagawa', 'Niigata', 'Toyama', 'Ishikawa', 'Fukui', 'Yamanashi', 'Nagano', 'Gifu', 'Shizuoka', 'Aichi', 'Mie',
+  'Shiga', 'Kyoto', 'Osaka', 'Hyogo', 'Nara', 'Wakayama', 'Tottori', 'Shimane', 'Okayama', 'Hiroshima', 'Yamaguchi',
+  'Tokushima', 'Kagawa', 'Ehime', 'Kochi', 'Fukuoka', 'Saga', 'Nagasaki', 'Kumamoto', 'Oita', 'Miyazaki', 'Kagoshima', 'Okinawa'
+];
+
+// ---------------------------------------------------------------- 幾何
+const polysOf = (g) => (g.type === 'Polygon' ? [g.coordinates] : g.type === 'MultiPolygon' ? g.coordinates : []);
+const ringArea = (r) => {
+  let a = 0;
+  for (let i = 0, n = r.length - 1; i < n; i++) a += r[i][0] * r[i + 1][1] - r[i + 1][0] * r[i][1];
+  return a / 2;
+};
+// d3 的方向: 外框順時針 ( 經緯度上有號面積為負 ), 洞逆時針
+const rewind = (g) => {
+  const fix = (p) => p.map((r, i) => ((ringArea(r) < 0) === (i === 0) ? r : r.slice().reverse()));
+  if (g.type === 'Polygon') return { type: 'Polygon', coordinates: fix(g.coordinates) };
+  return { type: 'MultiPolygon', coordinates: g.coordinates.map(fix) };
+};
+const projectGeom = (g, p) => {
+  const ring = (r) => r.map((c) => p(c));
+  if (g.type === 'Polygon') return { type: 'Polygon', coordinates: g.coordinates.map(ring) };
+  return { type: 'MultiPolygon', coordinates: g.coordinates.map((s) => s.map(ring)) };
+};
+const eachCoord = (g, cb) => { for (const poly of polysOf(g)) for (const r of poly) for (const c of r) cb(c); };
+
+// ---------------------------------------------------------------- 地圖檔 ( 同 chinamapadv )
+const scale1000 = (fc) => {
+  let [x0, y0, x1, y1] = [Infinity, Infinity, -Infinity, -Infinity];
+  for (const f of fc.features) eachCoord(f.geometry, ([x, y]) => { x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y); });
+  const k = 1000 / (x1 - x0);
+  for (const f of fc.features) eachCoord(f.geometry, (c) => { c[0] = (c[0] - x0) * k; c[1] = (c[1] - y0) * k; });
+};
+// features ( 已投影 ) 為下層 lower, 依 group(props) 合成上層 upper, 上層的 properties 由 upperProps(code, props[]) 給
+const build = ({ features, lower, upper, group, upperProps, file }) => {
+  const fc = { type: 'FeatureCollection', features };
+  scale1000(fc);
+  let topo = topology({ [lower]: fc });
+  topo = presimplify(topo);
+  topo = simplify(topo, MIN_AREA);
+  // 小島過濾掉, 但竹島 ( 不到 1km², 選用的 ) 留著
+  const keepArcs = new Set();
+  const arcsOf = (a) => (Array.isArray(a) ? a.forEach(arcsOf) : keepArcs.add(a < 0 ? ~a : a));
+  for (const g of topo.objects[lower].geometries) if (g.properties.extra === 'takeshima') arcsOf(g.arcs);
+  const weight = filterAttachedWeight(topo, MIN_AREA * 4);
+  topo = filter(topo, (ring, interior) => ring.some((a) => keepArcs.has(a < 0 ? ~a : a)) || weight(ring, interior));
+  topo = quantize(topo, QUANT);
+  const geoms = topo.objects[lower].geometries;
+  // 簡化後消失的單位: 選用的 ( 全國圖上的竹島 ) 拿掉, 其他的不行
+  const gone = (g) => !g.type || !g.arcs || !g.arcs.length;
+  const lost = geoms.filter((g) => gone(g) && !g.properties.extra).map((g) => `${g.properties.code} ${g.properties.name}`);
+  if (lost.length) throw new Error(`${file}: lost in simplification: ${lost.join(', ')}`);
+  topo.objects[lower].geometries = geoms.filter((g) => !gone(g));
+  const by = {};
+  for (const g of topo.objects[lower].geometries) (by[group(g.properties)] = by[group(g.properties)] || []).push(g);
+  topo.objects[upper] = {
+    type: 'GeometryCollection',
+    geometries: Object.entries(by).map(([code, gs]) => ({ ...mergeArcs(topo, gs), properties: upperProps(code, gs.map((g) => g.properties)) }))
+  };
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(topo));
+  return fs.statSync(file).size;
+};
+
+// 下層合成上層 ( 未投影, 給全國圖用 ): 區 -> 政令市
+const dissolve = (features, group, props) => {
+  const topo = topology({ c: { type: 'FeatureCollection', features } });
+  const by = {};
+  for (const g of topo.objects.c.geometries) (by[group(g.properties)] = by[group(g.properties)] || []).push(g);
+  return Object.entries(by).map(([code, gs]) => ({
+    type: 'Feature', properties: props(code, gs.map((g) => g.properties)), geometry: feature(topo, mergeArcs(topo, gs)).geometry
+  }));
+};
+
+const sum = (a, k) => a.reduce((s, p) => s + (p[k] || 0), 0);
+// 都道府縣的簡稱: 去掉都、府、縣 ( 北海道不變 )
+const prefShort = (s) => (s === '北海道' ? s : s.replace(/[都府県]$/, ''));
+// 市區町村、區的簡稱: 去掉市、區、町、村 ( 剩兩個字以上才算; 所属未定地沒有 )
+const cityShort = (s) => { const t = s.replace(/[市区町村]$/, ''); return t !== s && t.length >= 2 ? { short: t } : {}; };
+
+(async () => {
+  const d3 = await import('d3-geo');
+  const src = await fetch();
+  // 依代碼合成市區町村 ( N03 一筆是一個多邊形, 全國十幾萬筆 ), 先簡化一次 ( 只是為了讓後面跑得動, 最後的簡化在 build )
+  const shp = path.join(src.n03, 'N03-20250101.shp');
+  const tmp = path.join(src.n03, 'dissolved.json');
+  if (!fs.existsSync(tmp)) {
+    console.log('dissolve N03 ...');
+    await mapshaper.runCommands(`-i ${shp} encoding=utf8 -dissolve2 N03_007 copy-fields=N03_001,N03_002,N03_003,N03_004,N03_005 -simplify 3% keep-shapes -o ${tmp} format=geojson`);
+  }
+  const raw = JSON.parse(fs.readFileSync(tmp)).features.filter((f) => f.geometry);
+  const garea = (g) => Math.round(d3.geoArea(g) * R * R);
+  const log = [];
+
+  // 下層單位 ( 市區町村, 政令市是區 )
+  const units = raw.map((f) => {
+    const p = f.properties;
+    const code = p.N03_007;
+    const ward = !!p.N03_005;
+    return {
+      code, pref: code.slice(0, 2), prefName: p.N03_001, ward,
+      name: ward ? p.N03_005 : p.N03_004, cityName: p.N03_004, county: p.N03_003 || '', sub: p.N03_002 || '',
+      geom: rewind(f.geometry), ...(NORTHERN.includes(code) ? { extra: 'northern' } : {})
+    };
+  });
+  // 竹島: 隠岐の島町在東經 132 度以西的部分
+  const oki = units.find((u) => u.code === OKINOSHIMA);
+  if (!oki) throw new Error(`not found: ${OKINOSHIMA} 隠岐の島町`);
+  const ps = polysOf(oki.geom);
+  const west = ps.filter((q) => q[0][0][0] < 132);
+  if (!west.length) throw new Error('takeshima: not found in 隠岐の島町');
+  oki.geom = { type: 'MultiPolygon', coordinates: ps.filter((q) => !west.includes(q)) };
+  const take = { geom: { type: 'MultiPolygon', coordinates: west } };
+  take.area = garea(take.geom);
+  // 政令市: 代碼是區的最小代碼個位捨去
+  const cityCode = {};
+  for (const u of units) if (u.ward) {
+    const k = `${u.pref}:${u.cityName}`;
+    cityCode[k] = Math.min(cityCode[k] || Infinity, +u.code);
+  }
+  for (const u of units) {
+    u.area = garea(u.geom);
+    if (u.ward) u.city = String(Math.floor(cityCode[`${u.pref}:${u.cityName}`] / 10) * 10).padStart(5, '0');
+    else u.city = u.code;
+    if (/^\d{2}000$/.test(u.code)) log.push(`unassigned: ${u.code} ${u.prefName} ${u.name} ${u.area}km²`);
+  }
+  const dup = {};
+  for (const u of units) (dup[u.code] = dup[u.code] || []).push(u);
+  for (const [c, us] of Object.entries(dup)) if (us.length > 1) throw new Error(`duplicated code ${c}: ${us.map((u) => u.name).join(' / ')}`);
+  const cities = {};
+  for (const u of units) {
+    if (cities[u.city]) continue;
+    cities[u.city] = { code: u.city, name: u.cityName, ...cityShort(u.cityName), pref: u.pref, ...(u.ward ? { designated: true } : {}), ...(u.county ? { county: u.county } : {}), ...(u.sub ? { sub: u.sub } : {}), ...(u.extra ? { extra: u.extra } : {}) };
+  }
+  for (const c of Object.values(cities)) if (cities[c.code] && units.some((u) => u.code === c.code && u.ward)) throw new Error(`city code collides with a ward: ${c.code}`);
+  const prefs = {};
+  for (const u of units) if (!prefs[u.pref]) {
+    const name = u.prefName;
+    prefs[u.pref] = { code: u.pref, iso: `JP-${u.pref}`, name, ...(prefShort(name) !== name ? { short: prefShort(name) } : {}), en: PREF_EN[+u.pref - 1] };
+  }
+
+  const wardProps = (u) => ({ code: u.code, name: u.name, ...cityShort(u.name), city: u.city, pref: u.pref, area: u.area, ...(u.extra ? { extra: u.extra } : {}) });
+  const cityProps = (code, ps) => ({ ...cities[code], area: sum(ps, 'area') });
+  const sizes = {};
+
+  // 全國: 政令市由區合成, 再投影、簡化, 都道府縣由市區町村合成. 北方領土、竹島是選用的 ( extra )
+  const albers = d3.geoConicEqualArea().rotate([-137, 0]).center([0, 36]).parallels([30, 42]).scale(1000).translate([0, 0]);
+  const cityFeatures = dissolve(
+    units.map((u) => ({ type: 'Feature', properties: wardProps(u), geometry: u.geom })),
+    (p) => p.city, cityProps
+  );
+  const takeCity = { type: 'Feature', properties: { ...TAKESHIMA, code: 'takeshima.c', attach: OKINOSHIMA, pref: 'takeshima', area: take.area }, geometry: take.geom };
+  sizes.nation = build({
+    features: [...cityFeatures, takeCity].map((f) => ({ ...f, geometry: projectGeom(f.geometry, albers) })),
+    lower: 'city', upper: 'prefecture', group: (p) => p.pref,
+    upperProps: (code, ps) => code === 'takeshima' ? { ...TAKESHIMA, code, attach: '32', area: take.area } : { ...prefs[code], area: sum(ps, 'area') },
+    file: path.join(out, 'nation.json')
+  });
+
+  // 各都道府縣: 等積圓錐, 標準緯線取範圍的 1/6 與 5/6. 沒有區的市區町村, 下層是它自己 ( 代碼 <代碼>00 )
+  const index = [];
+  for (const p of Object.values(prefs)) {
+    const us = units.filter((u) => u.pref === p.code);
+    let [a0, b0, a1, b1] = [Infinity, Infinity, -Infinity, -Infinity];
+    for (const u of us) if (!u.extra) eachCoord(u.geom, ([x, y]) => { a0 = Math.min(a0, x); a1 = Math.max(a1, x); b0 = Math.min(b0, y); b1 = Math.max(b1, y); });
+    const lc = (a0 + a1) / 2, pc = (b0 + b1) / 2, d = b1 - b0;
+    const proj = d3.geoConicEqualArea().rotate([-lc, 0]).center([0, pc]).parallels([b0 + d / 6, b1 - d / 6]).scale(1000).translate([0, 0]);
+    const features = us.map((u) => ({ type: 'Feature', properties: u.ward ? wardProps(u) : { ...wardProps(u), code: `${u.code}00` }, geometry: u.geom }));
+    if (p.code === '32') features.push({ type: 'Feature', properties: { ...TAKESHIMA, code: 'takeshima.w', attach: `${OKINOSHIMA}00`, city: 'takeshima', pref: p.code, area: take.area }, geometry: take.geom });
+    sizes[p.code] = build({
+      features: features.map((f) => ({ ...f, geometry: projectGeom(f.geometry, proj) })),
+      lower: 'ward', upper: 'city', group: (q) => q.city,
+      upperProps: (code, ps) => code === 'takeshima' ? { ...TAKESHIMA, code, attach: OKINOSHIMA, area: take.area } : cityProps(code, ps),
+      file: path.join(out, 'prefecture', `${p.code}.json`)
+    });
+    index.push(p);
+  }
+  index.sort((a, b) => a.code.localeCompare(b.code));
+  fs.writeFileSync(path.join(out, 'index.json'), JSON.stringify({
+    source: '国土数値情報 ( 行政区域 ), 国土交通省',
+    license: 'CC BY 4.0',
+    date: '2025-01-01',
+    // 全國圖的範圍只框離本土 ( 四島 ) 這個倍數的對角線以內的島: 含八重山、與那國, 不含南鳥島、沖ノ鳥島
+    reach: 0.48,
+    prefectures: index
+  }));
+
+  const kb = (n) => `${(n / 1024).toFixed(0)}KB`;
+  const total = Object.values(sizes).reduce((a, b) => a + b, 0);
+  const top = Object.entries(sizes).filter(([k]) => k !== 'nation').sort((a, b) => b[1] - a[1]).slice(0, 3);
+  for (const l of log) console.log(l);
+  console.log(`${units.length} units, ${Object.keys(cities).length} cities ( ${Object.values(cities).filter((c) => c.designated).length} designated ), takeshima ${take.area}km²; nation ${kb(sizes.nation)}; ${index.length} prefectures, largest ${top.map(([k, v]) => `${k} ${kb(v)}`).join(', ')}; total ${kb(total)}`);
+})().catch((e) => { console.error(e); process.exit(1); });
