@@ -66,11 +66,12 @@ const scale1000 = (fc) => {
   for (const f of fc.features) eachCoord(f.geometry, ([x, y]) => { x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y); });
   const k = 1000 / (x1 - x0);
   for (const f of fc.features) eachCoord(f.geometry, (c) => { c[0] = (c[0] - x0) * k; c[1] = (c[1] - y0) * k; });
+  return ([x, y]) => [(x - x0) * k, (y - y0) * k];
 };
-// features ( 已投影 ) 為下層 lower, 依 group(props) 合成上層 upper, 上層的 properties 由 upperProps(code, props[]) 給
+// features ( 已投影 ) 為下層 lower. 回傳檔案大小與投影座標 -> 檔案座標 ( tf, 縮放到寬 1000 ), 依 group(props) 合成上層 upper, 上層的 properties 由 upperProps(code, props[]) 給
 const build = ({ features, lower, upper, group, upperProps, file }) => {
   const fc = { type: 'FeatureCollection', features };
-  scale1000(fc);
+  const tf = scale1000(fc);
   let topo = topology({ [lower]: fc });
   topo = presimplify(topo);
   topo = simplify(topo, MIN_AREA);
@@ -95,7 +96,7 @@ const build = ({ features, lower, upper, group, upperProps, file }) => {
   };
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, JSON.stringify(topo));
-  return fs.statSync(file).size;
+  return { size: fs.statSync(file).size, tf };
 };
 
 // 下層合成上層 ( 未投影, 給全國圖用 ): 區 -> 政令市
@@ -179,6 +180,34 @@ const cityShort = (s) => { const t = s.replace(/[市区町村]$/, ''); return t 
   const cityProps = (code, ps) => ({ ...cities[code], area: sum(ps, 'area') });
   const sizes = {};
 
+  // 離島框 ( 圖表的 inset 設定, 預設開 ): 經緯度範圍 box [西, 南, 東, 北] 內的島整塊移過去, 左上角對到 to [經, 緯], 放大 k 倍 ( 選填 ).
+  // 沒有 to 的: 開啟時不移、也不框進地圖範圍 ( 會被裁掉 ). name / en: 框左上角的名稱. 存檔案座標
+  // proj: 投影, tf: 投影座標 -> 檔案座標 ( build 回傳的 )
+  const insetOf = (proj, tf, list) => list.map(({ box: [l0, b0, l1, b1], to, k, name, en }) => {
+    const ps = [[l0, b0], [l1, b0], [l0, b1], [l1, b1], [(l0 + l1) / 2, b0], [(l0 + l1) / 2, b1]].map((q) => tf(proj(q)));
+    const r = (v) => Math.round(v * 100) / 100;
+    const xs = ps.map((q) => q[0]), ys = ps.map((q) => q[1]);
+    return { box: [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)].map(r), ...(to ? { to: tf(proj(to)).map(r) } : {}), ...(k ? { k } : {}), ...(name ? { name, en } : {}) };
+  });
+
+  // 縣圖的離島框 ( 同上 ). 東京都: 伊豆諸島 ( 大島到青ヶ島 ) 與小笠原群島 ( 聟島、父島、母島列島 ) 縮成 0.3 倍並排在本土右邊, 本土可以畫大.
+  // 鳥島、西之島、硫黄島、南鳥島、沖ノ鳥島本來就在範圍外 ( 見下面的 core、reach )
+  const PREF_INSET = {
+    13: [
+      { box: [139, 32.3, 140, 34.85], to: [139.95, 35.86], k: 0.3, name: '伊豆諸島', en: 'Izu Is.' },
+      { box: [141.5, 26.3, 143, 28], to: [140.27, 35.86], k: 0.3, name: '小笠原諸島', en: 'Ogasawara Is.' }
+    ],
+    // 鹿児島県: 吐噶喇列島與奄美群島縮成一半, 放到薩摩半島西邊的東海
+    46: [
+      { box: [128, 26.9, 130.2, 30.1], to: [128.6, 32.35], k: 0.5, name: 'トカラ・奄美', en: 'Tokara & Amami' }
+    ],
+    // 沖縄県: 先島諸島 ( 宮古、八重山, 含同屬石垣市的尖閣諸島 ) 縮小放到本島西北, 大東諸島縮小放到本島東南
+    47: [
+      { box: [122, 23.9, 125.6, 26.1], to: [125.0, 27.75], k: 0.6, name: '先島諸島', en: 'Sakishima Is.' },
+      { box: [130.5, 24, 132, 26.5], to: [128.6, 26.6], k: 0.5, name: '大東諸島', en: 'Daito Is.' }
+    ]
+  };
+
   // 全國: 政令市由區合成, 再投影、簡化, 都道府縣由市區町村合成. 北方領土、竹島是選用的 ( extra )
   const albers = d3.geoConicEqualArea().rotate([-137, 0]).center([0, 36]).parallels([30, 42]).scale(1000).translate([0, 0]);
   const cityFeatures = dissolve(
@@ -186,12 +215,13 @@ const cityShort = (s) => { const t = s.replace(/[市区町村]$/, ''); return t 
     (p) => p.city, cityProps
   );
   const takeCity = { type: 'Feature', properties: { ...TAKESHIMA, code: 'takeshima.c', attach: OKINOSHIMA, pref: 'takeshima', area: take.area }, geometry: take.geom };
-  sizes.nation = build({
+  const nation = build({
     features: [...cityFeatures, takeCity].map((f) => ({ ...f, geometry: projectGeom(f.geometry, albers) })),
     lower: 'city', upper: 'prefecture', group: (p) => p.pref,
     upperProps: (code, ps) => code === 'takeshima' ? { ...TAKESHIMA, code, attach: '32', area: take.area } : { ...prefs[code], area: sum(ps, 'area') },
     file: path.join(out, 'nation.json')
   });
+  sizes.nation = nation.size;
 
   // 各都道府縣: 等積圓錐, 標準緯線取範圍的 1/6 與 5/6. 沒有區的市區町村, 下層是它自己 ( 代碼 <代碼>00 )
   const index = [];
@@ -203,12 +233,14 @@ const cityShort = (s) => { const t = s.replace(/[市区町村]$/, ''); return t 
     const proj = d3.geoConicEqualArea().rotate([-lc, 0]).center([0, pc]).parallels([b0 + d / 6, b1 - d / 6]).scale(1000).translate([0, 0]);
     const features = us.map((u) => ({ type: 'Feature', properties: u.ward ? wardProps(u) : { ...wardProps(u), code: `${u.code}00` }, geometry: u.geom }));
     if (p.code === '32') features.push({ type: 'Feature', properties: { ...TAKESHIMA, code: 'takeshima.w', attach: `${OKINOSHIMA}00`, city: 'takeshima', pref: p.code, area: take.area }, geometry: take.geom });
-    sizes[p.code] = build({
+    const built = build({
       features: features.map((f) => ({ ...f, geometry: projectGeom(f.geometry, proj) })),
       lower: 'ward', upper: 'city', group: (q) => q.city,
       upperProps: (code, ps) => code === 'takeshima' ? { ...TAKESHIMA, code, attach: OKINOSHIMA, area: take.area } : cityProps(code, ps),
       file: path.join(out, 'prefecture', `${p.code}.json`)
     });
+    sizes[p.code] = built.size;
+    if (PREF_INSET[p.code]) p.inset = insetOf(proj, built.tf, PREF_INSET[p.code]);
     // 東京都: 主體只取本土 ( 島嶼各自都超過面積的 1% ), 框到伊豆諸島的青ヶ島為止; 鳥島、小笠原村照畫, 在框外
     if (p.code === '13') Object.assign(p, { core: 0.5, reach: 4 });
     index.push(p);
@@ -220,6 +252,14 @@ const cityShort = (s) => { const t = s.replace(/[市区町村]$/, ''); return t 
     date: '2025-01-01',
     // 全國圖的範圍只框離本土 ( 四島 ) 這個倍數的對角線以內的島: 含八重山、與那國, 不含南鳥島、沖ノ鳥島
     reach: 0.48,
+    // 全國圖的離島框: 沖繩與奄美 ( 吐噶喇以南 ) 移到左上的日本海; 小笠原群島 ( 聟島、父島、母島列島 ) 放大四倍移到房總半島東南方.
+    // 西之島、火山列島 ( 硫黄島 ) 不移、不框; 南鳥島、沖ノ鳥島本來就在範圍外
+    inset: insetOf(albers, nation.tf, [
+      { box: [122, 24, 132, 28.8], to: [128.6, 45.6], name: '沖縄・奄美', en: 'Okinawa & Amami' },
+      { box: [141.5, 26.3, 143, 28], to: [141.4, 34.9], k: 4, name: '小笠原諸島', en: 'Ogasawara Is.' },
+      { box: [140.5, 24, 142.5, 26.2] },
+      { box: [140.5, 26.3, 141.5, 28] }
+    ]),
     prefectures: index
   }));
 

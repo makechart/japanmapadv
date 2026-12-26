@@ -1,5 +1,11 @@
 # Change Logs
 
+## v0.0.3
+
+ - island insets ( new config `inset`, on by default ): far-off islands are moved, optionally rescaled, into empty corners with a named frame - nation ( Okinawa & Amami, Ogasawara; Iwo and Nishinoshima left out ), Tokyo ( Izu, Ogasawara ), Kagoshima ( Tokara & Amami ), Okinawa ( Sakishima, Daito ). Islands stay in place in the 3d and cartogram modes and when zoomed in
+ - frames widen to fit their names, and region names near the edge are pushed inward instead of being cut off
+ - tests: `nation:inset-off`, `prefecture:KG`
+
 ## v0.0.2
 
  - fix: a few points ( where topojson closes a tiny ring with the same point it started with ) were rescaled twice and flew off, drawing long spikes - very visible as walls in the 3d style

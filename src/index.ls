@@ -367,11 +367,14 @@ load-geo = ({manager, cls, topojson, level}) ->
     if (hit = find-name all, s) => hit.v else null
   # 圖資來源 ( 圖上的 attribution )
   source = {text: index.source}
-  {national, prefecture, towns, villages, outline, upper, lower, source, reach: index.reach}
+  # 離島框 ( config 的 inset, 見 tool/map.js ): 只用在整張全國圖、縣圖, 單一市區町村不用
+  inset = if only => [] else (if national => index.inset else prefecture.inset) or []
+  {national, prefecture, towns, villages, outline, upper, lower, source, reach: index.reach, inset}
 
 # 選用的地區 ( config 的 region ) -> 目前的 towns / villages / 外框等. 單位的節點都先建好, 關掉的藏起來 ( render ).
 # 竹島 ( pieces, 帶 attach ) 不是單位: 開啟、而且要併進的單位在圖上時, 形狀併進那個單位
 apply-region = (geo, r = {}) ->
+  apply-inset geo, r.inset
   is-on = (f) -> !f.extra or !!r[f.extra]
   geo.towns = geo.all-towns.filter is-on
   geo.villages = geo.all-villages.filter (v) -> is-on(v) and is-on(geo.feat[v.tcode])
@@ -391,13 +394,29 @@ apply-region = (geo, r = {}) ->
   geo.overflow = geo.base-overflow or outline.length > geo.base-outline.length
   # 地圖範圍 ( bx ) 也框進開啟的竹島
   ext = [].concat.apply [], geo.pieces.filter((p) -> p.level == \town and r[p.extra] and geo.active[p.attach]).map (.polys)
-  geo.main = geo.base-main ++ ext
-  b = [0, 0, geo.W, geo.H]
-  each-point ext, (q) -> b := [b.0 <? q.0, b.1 <? q.1, b.2 >? q.0, b.3 >? q.1]
+  ins = if geo.inset-on => [].concat.apply [], geo.insets.map (.polys) else []
+  base = if geo.inset-on => geo.base-main.filter (p) -> !geo.hide.has(p) else geo.base-main
+  geo.main = base ++ ins ++ ext
+  b = [Infinity, Infinity, -Infinity, -Infinity]
+  each-point geo.main, (q) -> b := [b.0 <? q.0, b.1 <? q.1, b.2 >? q.0, b.3 >? q.1]
+  if geo.inset-on => for s in geo.insets => b = [b.0 <? s.frame.0, b.1 <? s.frame.1, b.2 >? s.frame.2, b.3 >? s.frame.3]
   geo.bx = b
   geo.vill-of = {}
   for v in geo.villages => geo.vill-of[][v.tcode].push v
   geo.rkey = JSON.stringify r
+
+# 離島框開關: 框內的點整批平移 ( 去或回 ), 用到這些點的單位重算面積、重心
+apply-inset = (geo, want) ->
+  want = !!want and geo.insets.length > 0
+  if want == !!geo.inset-on => return
+  geo.inset-on = want
+  fs = new Set!
+  for s in geo.insets
+    for q in s.pts
+      if want => [q.0, q.1] = [s.tx + (q.0 - s.gx) * s.k, s.ty + (q.1 - s.gy) * s.k]
+      else [q.0, q.1] = [s.gx + (q.0 - s.tx) / s.k, s.gy + (q.1 - s.ty) / s.k]
+    for f in s.feats => fs.add f
+  fs.forEach (f) -> f <<< metrics(f.polys)
 
 # 顯示的名稱: ja 全名 / short 簡稱 ( 東京、大阪 ) / en 英文. 沒有的用全名
 set-script = (geo, script) ->
@@ -411,7 +430,7 @@ mod = ({context, t, data, manager, cls}) ->
   {format, anim: {join}} = chart.utils
   t = t or (-> it)
   level = data.level or \nation
-  {national, prefecture, towns, villages, outline, upper, lower, source, reach} <- load-geo({manager, cls, topojson, level}).then _
+  {national, prefecture, towns, villages, outline, upper, lower, source, reach, inset} <- load-geo({manager, cls, topojson, level}).then _
   # 範圍不含遠方的小島, 全部框進來主體會縮成一點.
   # 主體 = 佔外框面積 1% 以上的區塊; 離主體的範圍超過它對角線兩倍 ( index 的 reach: 全國圖 0.48, 含八重山、不含南鳥島、沖ノ鳥島 ) 的不算.
   # 縣圖可以在 index 的該縣另設 core ( 主體的面積比例 ) 與 reach: 東京都的島嶼各自都超過 1%, 全部框進來本土只剩一點
@@ -446,6 +465,35 @@ mod = ({context, t, data, manager, cls}) ->
     q.1 = (q.1 - y0) * k
   W = 1000
   H = (y1 - y0) * k
+  # 離島框: 中心落在 box 裡的區塊 ( 外框與各單位的 ) 整批移過去, 左上角對到 to, 放大 k 倍 ( 預設 1, 比例不變 ). 外圍加一個框 ( frame ).
+  # 沒有 to 的是開啟時不框進範圍的區塊 ( hide )
+  # 先記下點與用到的單位, 實際移動由 apply-inset 依 config 開關
+  sc = (x, y) -> [(x - x0) * k, (y - y0) * k]
+  insets = inset.map((s) ->
+    [a0, b0] = sc s.box.0, s.box.1
+    [a1, b1] = sc s.box.2, s.box.3
+    pts = new Set!
+    polys = []
+    feats = []
+    hit = (p) ->
+      c = bb [[p.0]]
+      [cx, cy] = [(c.0 + c.2) / 2, (c.1 + c.3) / 2]
+      if !(cx >= a0 and cx <= a1 and cy >= b0 and cy <= b1) => return false
+      each-point [p], (q) -> pts.add q
+      true
+    for p in outline => if hit p => polys.push p
+    for f in towns ++ villages => if (f.polys.filter hit).length => feats.push f
+    if !pts.size => return null
+    if !s.to => return {polys, hide: true}
+    g = bb polys
+    [tx, ty] = sc s.to.0, s.to.1
+    m = W * 0.01
+    z = s.k or 1
+    {name: s.name, en: s.en, pts: Array.from(pts), polys, feats, gx: g.0, gy: g.1, tx, ty, k: z, frame: [tx - m, ty - m, tx + (g.2 - g.0) * z + m, ty + (g.3 - g.1) * z + m]}
+  ).filter -> it
+  # 沒有 to 的: 開啟時不移, 也不算進範圍 ( 在範圍外, 跟南鳥島一樣被裁掉 )
+  hide = new Set [].concat.apply [], insets.filter((.hide)).map (.polys)
+  insets = insets.filter -> !it.hide
   for f in towns ++ villages
     f <<< metrics(f.polys)
     f.polys0 = f.polys
@@ -456,7 +504,7 @@ mod = ({context, t, data, manager, cls}) ->
   villages = villages.filter -> !it.attach
   geo = {
     all-towns: towns, all-villages: villages, pieces, base-outline: outline, base-overflow: overflow
-    base-main: main, W, H, feat, national, single: false, source
+    base-main: main, W, H, feat, national, single: false, source, insets, hide
     has-extra: [k for k of Object.fromEntries((towns ++ pieces).filter((.extra)).map -> [it.extra, true])]
   }
   apply-region geo, {}
@@ -599,6 +647,7 @@ mod = ({context, t, data, manager, cls}) ->
     region:
       northern: type: \boolean, default: false, desc: {en: "also draw the Northern Territories ( Shikotan and the five villages on Kunashiri and Iturup, under Russian administration ) as municipalities of Hokkaido", "zh-TW": "也畫出北方領土 ( 色丹島與國後、擇捉島上的六個村，俄羅斯管轄 )，是北海道的市區町村"}
       takeshima: type: \boolean, default: false, desc: {en: "also draw Takeshima ( Dokdo, under South Korean administration ), as part of Okinoshima Town, Shimane", "zh-TW": "也畫出竹島 ( 獨島，韓國管轄 )，併入島根縣隠岐の島町"}
+    inset: type: \boolean, default: true, desc: {en: "move far-off islands into boxes in the empty corners, at the same scale ( Okinawa and Amami, the Ogasawara Islands on the nation map ), so the main islands get more room. Off: draw them where they are", "zh-TW": "把遠方的離島整塊移到地圖空白的角落並加框，比例不變 ( 全國圖的沖繩與奄美、小笠原群島 )，本土可以畫大一點。關掉時畫在實際位置"}
     attribution: type: \boolean, default: true, desc: {en: "show the map data source ( 国土数値情報, MLIT Japan ) at the bottom right. The data license ( CC BY 4.0 ) asks for this credit wherever the map is shown; turn it off only if you credit the source elsewhere", "zh-TW": "在右下角顯示圖資來源 ( 国土数値情報，日本國土交通省 )。圖資的授權 ( CC BY 4.0 ) 要求顯示地圖的地方註明來源；只有在其他地方已註明時才建議關掉"}
   }
 
@@ -632,7 +681,7 @@ mod = ({context, t, data, manager, cls}) ->
     @angle = null
     @tint = tint = new chart.utils.tint!
     @g = Object.fromEntries <[view legend scale]>.map ~> [it, @layout.get-group it]
-    @g <<< Object.fromEntries <[bg base units solid outline leader bubble label]>.map ~> [it, mk(@g.view, \g, it)]
+    @g <<< Object.fromEntries <[bg base units solid outline inset leader bubble label]>.map ~> [it, mk(@g.view, \g, it)]
     # 立體: 每一格重畫的切片 ( 重複使用 ), 與驅動立體轉場的補間 ( 不在畫面上 )
     @pool = []
     @_t3 = document.createElementNS svgns, \g
@@ -665,6 +714,9 @@ mod = ({context, t, data, manager, cls}) ->
       @outline[t.code] = mk @g.outline, \path
       @outline[t.code].setAttribute \fill, \none
     @g.outline.style.pointerEvents = \none
+    @frame = mk @g.inset, \path
+    @frame.setAttribute \fill, \none
+    @g.inset.style.pointerEvents = \none
     @g.leader.style.pointerEvents = \none
     # 圖資來源, 右下角
     @attr = mk @g.view, \text, \attribution
@@ -826,6 +878,8 @@ mod = ({context, t, data, manager, cls}) ->
     # 選用的地區 ( region ) 有變: 重算 towns / villages 等, 關掉的單位藏起來. 有變時回傳 true
     region: ->
       r = Object.fromEntries <[northern takeshima]>.map ~> [it, !!(@cfg.region or {})[it]]
+      # 立體與 cartogram 不移離島 ( 框在旋轉、變形後對不準 )
+      r.inset = @cfg.inset != false and !@local.is3d! and @cfg.mode != \cartogram
       if JSON.stringify(r) == @geo.rkey => return false
       apply-region @geo, r
       for f in @geo.all-towns ++ @geo.all-villages => if !@geo.active[f.code]
@@ -1043,6 +1097,24 @@ mod = ({context, t, data, manager, cls}) ->
       ts = @geo.towns.filter ~> @local.expanded it
       if ts.length => ts else null
 
+    # 離島框的名稱: 更新文字節點 ( 多的藏起來 ), 傳回各名稱要的寬度 ( px, 含左右留白 )
+    inset-names: (ins) ->
+      @frame-name = @frame-name or []
+      # 藏起來的節點量不到寬度, 量的時候先打開
+      shown = @g.inset.style.display
+      @g.inset.style.display = ''
+      ws = ins.map (s, i) ~>
+        t = @frame-name[i] or (@frame-name[i] = mk @g.inset, \text)
+        t.textContent = if @cfg.label.script == \en => (s.en or s.name or '') else (s.name or '')
+        t.setAttribute \font-size, '0.7em'
+        t.setAttribute \dominant-baseline, \hanging
+        t.setAttribute \fill, \#888
+        t.style.display = ''
+        if t.textContent => t.getComputedTextLength! + 8 else 0
+      for t, i in @frame-name => if i >= ins.length => t.style.display = \none
+      @g.inset.style.display = shown
+      ws
+
     # 視角參數 ( 不含旋轉角度 ): 中心、縮放與位移. 立體的轉場就在這些參數之間補間
     view-param: ->
       box = @box
@@ -1069,7 +1141,19 @@ mod = ({context, t, data, manager, cls}) ->
       if focus or @geo.overflow => @g.view.setAttribute \clip-path, "url(\##{@clip.parentNode.id})"
       else @g.view.removeAttribute \clip-path
       if !is3d =>
-        s = Math.min((box.width - 2 * pad) / w, (box.height - 2 * pad) / h) >? 0.01
+        fit = (w, h) -> Math.min((box.width - 2 * pad) / w, (box.height - 2 * pad) / h) >? 0.01
+        s = fit w, h
+        # 離島框要放得下名稱 ( px ): 框的右緣依縮放往右延, 地圖範圍跟著變寬, 縮放再重算幾次
+        ins = if @geo.inset-on and !focus => @geo.insets else []
+        ws = @local.inset-names ins
+        grow = (s) -> ins.map (t, i) -> f = t.frame; [f.0, f.1, f.2 >? f.0 + ws[i] / s, f.3]
+        if ins.length =>
+          [x0, x1] = [cx - w / 2, cx + w / 2]
+          for i from 0 til 6
+            r = x1
+            for f in grow s => r = r >? f.2
+            [cx, w] = [(x0 + r) / 2, r - x0]
+            s = fit w, h
         # 泡泡模式: 推開的泡泡可能超出地圖, 範圍要含泡泡. 泡泡大小是地圖單位,
         # 間距 ( px ) 用只看地圖時的縮放 ( ps ) 換算, 畫的時候也用它, 位置才一致
         ps = s
@@ -1081,8 +1165,8 @@ mod = ({context, t, data, manager, cls}) ->
             x1 = x1 >? b.x + b.r
             y1 = y1 >? b.y + b.r
           [cx, cy, w, h] = [(x0 + x1) / 2, (y0 + y1) / 2, x1 - x0, y1 - y0]
-          s = Math.min((box.width - 2 * pad) / w, (box.height - 2 * pad) / h) >? 0.01
-        return {is3d, cx, cy, s, ps, ox: box.width / 2 - cx * s, oy: box.height / 2 - cy * s}
+          s = fit w, h
+        return {is3d, cx, cy, s, ps, frames: grow(s), ox: box.width / 2 - cx * s, oy: box.height / 2 - cy * s}
       tl = @cfg.extrude.tilt * Math.PI / 180
       [ct, st] = [Math.cos(tl), Math.sin(tl)]
       # 用外接圓決定縮放, 旋轉時大小不會跳
@@ -1122,6 +1206,20 @@ mod = ({context, t, data, manager, cls}) ->
       @g.bg.setAttribute \height, @box.height
       # _raw: base 的 data-accessor 取這個 ( 平面的頂面、立體的每一片都掛同一個物件 )
       for f in units => @node[f.code].g.__data__._raw = ((@rec[f.code] or {}).row or {})._raw or null
+      # 離島框與框的名稱 ( 左上角 ). 放大到某個區塊時不畫
+      # 框的大小已在 view-param 依名稱寬度放寬 ( v.frames )
+      frames = if v.is3d => [] else v.frames
+      @g.inset.style.display = if frames.length => '' else \none
+      if frames.length =>
+        fd = if instant => 0 else 350
+        @anim.tween @frame, {
+          d: frames.map((b) -> 'M' + [[b.0, b.1], [b.2, b.1], [b.2, b.3], [b.0, b.3]].map((q) -> v.pt(q.0, q.1).map(-> it.toFixed 2).join(',')).join('L') + 'Z').join('')
+          stroke: \#999
+          "stroke-width": 1
+        }, {duration: fd}
+        for b, i in frames
+          [x, y] = v.pt b.0, b.1
+          @anim.tween @frame-name[i], {x: x + 4, y: y + 4}, {duration: fd}
       if v.is3d => return @local.draw3d instant
       @s3 = null
       @g.solid.style.display = \none
@@ -1288,9 +1386,15 @@ mod = ({context, t, data, manager, cls}) ->
         size = lf.size or '1em'
         # 字級不補間: 要先量寬度
         n.label.setAttribute \font-size, (if f.level == \village => "calc(#size * 0.7)" else size)
-        if cfg.label.fit and room and n.label.getComputedTextLength! > room(f) =>
+        tw = n.label.getComputedTextLength!
+        if cfg.label.fit and room and tw > room(f) =>
           n.label.style.display = \none
           continue
+        # 靠邊的名稱往內推, 不超出畫面被切掉
+        th = n.label.getBBox!height
+        bw = @box.width
+        bh = @box.height
+        p = [p.0 >? tw / 2 + 2 <? bw - tw / 2 - 2, p.1 >? th / 2 + 2 <? bh - th / 2 - 2]
         list.push f
         drawn["l:#{f.code}"] = true
         if fresh "l:#{f.code}" =>

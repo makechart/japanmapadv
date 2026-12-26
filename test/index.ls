@@ -81,6 +81,7 @@ mctest.suite do
     TK: sample \東京都
     HK: sample \北海道
     OK: sample \沖縄県
+    KG: sample \鹿児島県
     SM: sample \島根県
   cases:
     # ---- 全國 ( 預設 level: nation ): 都道府縣 > 市區町村
@@ -112,6 +113,8 @@ mctest.suite do
         {"13201": 1, "14100": 2, "14130": 3, "08208": 4, "12224": 5, "27100": 6}
 
     * name: "nation:no-attribution", config: {attribution: false}, data: \nation
+    # ---- 離島框 ( inset, 預設開 ): 關掉時沖繩、小笠原畫在實際位置
+    * name: "nation:inset-off", config: {inset: false}, data: \nation
     # ---- 選用的地區 ( region ): 北方領土、竹島
     * name: "nation:northern", config: {region: {northern: true}, village: {mode: \all}}, data: \nation
     * name: "nation:takeshima", config: {region: {takeshima: true}}, data: \nation
@@ -129,6 +132,7 @@ mctest.suite do
     * name: "prefecture:HK-bubble", block: {level: 'prefecture/hokkaido'}, config: {mode: \bubble}, data: \HK
     * name: "prefecture:HK-northern", block: {level: 'prefecture/01'}, config: {region: {northern: true}}, data: \HK
     * name: "prefecture:OK", block: {level: 'prefecture/沖縄県'}, data: \OK
+    * name: "prefecture:KG", block: {level: 'prefecture/鹿児島'}, data: \KG
     * name: "prefecture:SM-takeshima", block: {level: 'prefecture/島根'}, config: {region: {takeshima: true}, village: {mode: \all}}, data: \SM
     * name: "prefecture:click", block: {level: 'prefecture/14'}, data: \KN, steps: [click('14100')]
     # 只有一個市區町村
