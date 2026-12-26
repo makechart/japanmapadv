@@ -414,6 +414,7 @@ mod = ({context, t, data, manager, cls}) ->
   {national, prefecture, towns, villages, outline, upper, lower, source, reach} <- load-geo({manager, cls, topojson, level}).then _
   # 範圍不含遠方的小島, 全部框進來主體會縮成一點.
   # 主體 = 佔外框面積 1% 以上的區塊; 離主體的範圍超過它對角線兩倍 ( index 的 reach: 全國圖 0.48, 含八重山、不含南鳥島、沖ノ鳥島 ) 的不算.
+  # 縣圖可以在 index 的該縣另設 core ( 主體的面積比例 ) 與 reach: 東京都的島嶼各自都超過 1%, 全部框進來本土只剩一點
   # 範圍外的照畫, 由 view 的裁切擋掉 ( overflow )
   oa = (p) -> Math.abs ring-area(p.0)
   total = outline.reduce ((a, p) -> a + oa(p)), 0
@@ -421,7 +422,7 @@ mod = ({context, t, data, manager, cls}) ->
     b = [Infinity, Infinity, -Infinity, -Infinity]
     each-point ps, (q) -> b := [b.0 <? q.0, b.1 <? q.1, b.2 >? q.0, b.3 >? q.1]
     b
-  B = bb outline.filter (p) -> oa(p) >= total * 0.01
+  B = bb outline.filter (p) -> oa(p) >= total * ((if national => 0 else prefecture.core) or 0.01)
   D = Math.hypot(B.2 - B.0, B.3 - B.1)
   main = outline.filter (p) ->
     c = bb [p]
@@ -436,7 +437,11 @@ mod = ({context, t, data, manager, cls}) ->
     y1 := y1 >? q.1
   overflow = main.length < outline.length
   k = 1000 / ((x1 - x0) or 1)
+  # topojson 補成 4 點的小環, 收尾的點跟第一點是同一個陣列: 每個點只換算一次, 不然會被移兩次而飛出去
+  done = new Set!
   for f in towns ++ villages ++ [{polys: outline}] => each-point f.polys, (q) ->
+    if done.has q => return
+    done.add q
     q.0 = (q.0 - x0) * k
     q.1 = (q.1 - y0) * k
   W = 1000
@@ -458,7 +463,7 @@ mod = ({context, t, data, manager, cls}) ->
   set-script geo, \ja
 
   # 範例資料 ( dist/sample/nation.json, 由 tool/sample.js 產生; 指數是虛構的亂數 ), 用到才載入.
-  # 每列 [都道府県, 市区町村, 区, ...值] ( 日文名稱 ): 全國圖取區空白的列; 縣圖取該縣區欄有值的列 ( 政令市以外的區欄是自己 )
+  # 每列 [都道府県, 市区町村, 区, ...值] ( 日文名稱 ): 全國圖取區空白的列; 縣圖取該縣的列: 區空白的是市区町村自己的值 ( 不然會是它各區的合計 ), 政令市以外的區欄是自己
   sample: ->
     get-json manager, cls, "sample/nation.json"
       .catch (e) ->
@@ -469,7 +474,7 @@ mod = ({context, t, data, manager, cls}) ->
           rows = rows.filter((r) -> !r.2).map (r) -> [r.0, r.1] ++ r.slice 3
           head = [head.0, head.1] ++ head.slice 3
         else
-          rows = rows.filter((r) -> r.0 == prefecture.name and r.1 and r.2).map (r) -> r.slice 1
+          rows = rows.filter((r) -> r.0 == prefecture.name and r.1).map (r) -> r.slice 1
           head = head.slice 1
         raw: rows.map (r) -> Object.fromEntries head.map (h, i) -> [h, r[i]]
         binding: {

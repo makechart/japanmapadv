@@ -209,6 +209,8 @@ const cityShort = (s) => { const t = s.replace(/[市区町村]$/, ''); return t 
       upperProps: (code, ps) => code === 'takeshima' ? { ...TAKESHIMA, code, attach: OKINOSHIMA, area: take.area } : cityProps(code, ps),
       file: path.join(out, 'prefecture', `${p.code}.json`)
     });
+    // 東京都: 主體只取本土 ( 島嶼各自都超過面積的 1% ), 框到伊豆諸島的青ヶ島為止; 鳥島、小笠原村照畫, 在框外
+    if (p.code === '13') Object.assign(p, { core: 0.5, reach: 4 });
     index.push(p);
   }
   index.sort((a, b) => a.code.localeCompare(b.code));
