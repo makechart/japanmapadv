@@ -16,6 +16,7 @@
 //  - northern: 北方領土 ( 色丹村、泊村、留夜別村、留別村、紗那村、蘂取村 ). 北海道底下的市區町村
 //  - takeshima: 竹島 ( N03 的隠岐の島町含它, 拆出來 ). 自成一塊, properties.attach 是開啟時併進的單位
 //    ( 全國圖: 島根県 / 隠岐の島町; 島根県圖: 隠岐の島町 / 隠岐の島町 )
+//  - senkaku: 尖閣諸島 ( N03 的石垣市含它, 拆出來 ). 同竹島, 併進沖縄県 / 石垣市. 圖表預設照畫 ( 日本實際管轄 )
 const fs = require('fs');
 const path = require('path');
 const mapshaper = require('mapshaper');
@@ -30,8 +31,12 @@ const MIN_AREA = 0.05;
 const QUANT = 1e5;
 const R = 6371.0088;
 const NORTHERN = ['01695', '01696', '01697', '01698', '01699', '01700'];
-const TAKESHIMA = { name: '竹島', kana: 'たけしま', en: 'Takeshima', extra: 'takeshima' };
-const OKINOSHIMA = '32528';
+// 從某個市區町村拆出來的選用地區 ( 竹島、尖閣諸島 ): from 是原本的單位, pick(多邊形) 挑出要拆的部分
+const PIECES = [
+  { name: '竹島', kana: 'たけしま', en: 'Takeshima', extra: 'takeshima', from: '32528', pick: (q) => q[0][0][0] < 132 },
+  { name: '尖閣諸島', kana: 'せんかくしょとう', en: 'Senkaku Is.', extra: 'senkaku', from: '47207', pick: (q) => q[0][0][1] > 25.3 }
+];
+const pieceProps = ({ name, kana, en, extra }) => ({ name, kana, en, extra });
 // 都道府縣的英文名 ( 代碼順 )
 const PREF_EN = [
   'Hokkaido', 'Aomori', 'Iwate', 'Miyagi', 'Akita', 'Yamagata', 'Fukushima', 'Ibaraki', 'Tochigi', 'Gunma', 'Saitama', 'Chiba',
@@ -75,10 +80,10 @@ const build = ({ features, lower, upper, group, upperProps, file }) => {
   let topo = topology({ [lower]: fc });
   topo = presimplify(topo);
   topo = simplify(topo, MIN_AREA);
-  // 小島過濾掉, 但竹島 ( 不到 1km², 選用的 ) 留著
+  // 小島過濾掉, 但竹島、尖閣諸島 ( 拆出來的選用地區, 很小 ) 留著
   const keepArcs = new Set();
   const arcsOf = (a) => (Array.isArray(a) ? a.forEach(arcsOf) : keepArcs.add(a < 0 ? ~a : a));
-  for (const g of topo.objects[lower].geometries) if (g.properties.extra === 'takeshima') arcsOf(g.arcs);
+  for (const g of topo.objects[lower].geometries) if (g.properties.attach) arcsOf(g.arcs);
   const weight = filterAttachedWeight(topo, MIN_AREA * 4);
   topo = filter(topo, (ring, interior) => ring.some((a) => keepArcs.has(a < 0 ? ~a : a)) || weight(ring, interior));
   topo = quantize(topo, QUANT);
@@ -140,15 +145,17 @@ const cityShort = (s) => { const t = s.replace(/[市区町村]$/, ''); return t 
       geom: rewind(f.geometry), ...(NORTHERN.includes(code) ? { extra: 'northern' } : {})
     };
   });
-  // 竹島: 隠岐の島町在東經 132 度以西的部分
-  const oki = units.find((u) => u.code === OKINOSHIMA);
-  if (!oki) throw new Error(`not found: ${OKINOSHIMA} 隠岐の島町`);
-  const ps = polysOf(oki.geom);
-  const west = ps.filter((q) => q[0][0][0] < 132);
-  if (!west.length) throw new Error('takeshima: not found in 隠岐の島町');
-  oki.geom = { type: 'MultiPolygon', coordinates: ps.filter((q) => !west.includes(q)) };
-  const take = { geom: { type: 'MultiPolygon', coordinates: west } };
-  take.area = garea(take.geom);
+  // 竹島: 隠岐の島町在東經 132 度以西的部分; 尖閣諸島: 石垣市在北緯 25.3 度以北的部分
+  for (const pc of PIECES) {
+    const u = units.find((x) => x.code === pc.from);
+    if (!u) throw new Error(`not found: ${pc.from} ( ${pc.extra} )`);
+    const ps = polysOf(u.geom);
+    const got = ps.filter(pc.pick);
+    if (!got.length) throw new Error(`${pc.extra}: not found in ${u.name}`);
+    u.geom = { type: 'MultiPolygon', coordinates: ps.filter((q) => !got.includes(q)) };
+    pc.geom = { type: 'MultiPolygon', coordinates: got };
+    pc.area = garea(pc.geom);
+  }
   // 政令市: 代碼是區的最小代碼個位捨去
   const cityCode = {};
   for (const u of units) if (u.ward) {
@@ -201,10 +208,12 @@ const cityShort = (s) => { const t = s.replace(/[市区町村]$/, ''); return t 
     46: [
       { box: [128, 26.9, 130.2, 30.1], to: [128.6, 32.35], k: 0.5, name: 'トカラ・奄美', en: 'Tokara & Amami' }
     ],
-    // 沖縄県: 先島諸島 ( 宮古、八重山, 含同屬石垣市的尖閣諸島 ) 縮小放到本島西北, 大東諸島縮小放到本島東南
+    // 沖縄県: 先島諸島 ( 宮古、八重山, 開啟時含同屬石垣市的尖閣諸島 ) 縮小放到本島西北, 大東諸島 ( 北大東、南大東 ) 放到本島東南.
+    // 沖大東島 ( 無人, 在南大東島南方 150km ) 不移、不框
     47: [
       { box: [122, 23.9, 125.6, 26.1], to: [125.0, 27.75], k: 0.6, name: '先島諸島', en: 'Sakishima Is.' },
-      { box: [130.5, 24, 132, 26.5], to: [128.6, 26.6], k: 0.5, name: '大東諸島', en: 'Daito Is.' }
+      { box: [130.5, 25.5, 132, 26.5], to: [128.6, 26.6], name: '大東諸島', en: 'Daito Is.' },
+      { box: [130.5, 24, 132, 25] }
     ]
   };
 
@@ -214,11 +223,12 @@ const cityShort = (s) => { const t = s.replace(/[市区町村]$/, ''); return t 
     units.map((u) => ({ type: 'Feature', properties: wardProps(u), geometry: u.geom })),
     (p) => p.city, cityProps
   );
-  const takeCity = { type: 'Feature', properties: { ...TAKESHIMA, code: 'takeshima.c', attach: OKINOSHIMA, pref: 'takeshima', area: take.area }, geometry: take.geom };
+  const pieceOf = (code) => PIECES.find((pc) => pc.extra === code);
+  const pieceCities = PIECES.map((pc) => ({ type: 'Feature', properties: { ...pieceProps(pc), code: `${pc.extra}.c`, attach: pc.from, pref: pc.extra, area: pc.area }, geometry: pc.geom }));
   const nation = build({
-    features: [...cityFeatures, takeCity].map((f) => ({ ...f, geometry: projectGeom(f.geometry, albers) })),
+    features: [...cityFeatures, ...pieceCities].map((f) => ({ ...f, geometry: projectGeom(f.geometry, albers) })),
     lower: 'city', upper: 'prefecture', group: (p) => p.pref,
-    upperProps: (code, ps) => code === 'takeshima' ? { ...TAKESHIMA, code, attach: '32', area: take.area } : { ...prefs[code], area: sum(ps, 'area') },
+    upperProps: (code, ps) => pieceOf(code) ? { ...pieceProps(pieceOf(code)), code, attach: pieceOf(code).from.slice(0, 2), area: pieceOf(code).area } : { ...prefs[code], area: sum(ps, 'area') },
     file: path.join(out, 'nation.json')
   });
   sizes.nation = nation.size;
@@ -232,11 +242,11 @@ const cityShort = (s) => { const t = s.replace(/[市区町村]$/, ''); return t 
     const lc = (a0 + a1) / 2, pc = (b0 + b1) / 2, d = b1 - b0;
     const proj = d3.geoConicEqualArea().rotate([-lc, 0]).center([0, pc]).parallels([b0 + d / 6, b1 - d / 6]).scale(1000).translate([0, 0]);
     const features = us.map((u) => ({ type: 'Feature', properties: u.ward ? wardProps(u) : { ...wardProps(u), code: `${u.code}00` }, geometry: u.geom }));
-    if (p.code === '32') features.push({ type: 'Feature', properties: { ...TAKESHIMA, code: 'takeshima.w', attach: `${OKINOSHIMA}00`, city: 'takeshima', pref: p.code, area: take.area }, geometry: take.geom });
+    for (const pc of PIECES) if (pc.from.slice(0, 2) === p.code) features.push({ type: 'Feature', properties: { ...pieceProps(pc), code: `${pc.extra}.w`, attach: `${pc.from}00`, city: pc.extra, pref: p.code, area: pc.area }, geometry: pc.geom });
     const built = build({
       features: features.map((f) => ({ ...f, geometry: projectGeom(f.geometry, proj) })),
       lower: 'ward', upper: 'city', group: (q) => q.city,
-      upperProps: (code, ps) => code === 'takeshima' ? { ...TAKESHIMA, code, attach: OKINOSHIMA, area: take.area } : cityProps(code, ps),
+      upperProps: (code, ps) => pieceOf(code) ? { ...pieceProps(pieceOf(code)), code, attach: pieceOf(code).from, area: pieceOf(code).area } : cityProps(code, ps),
       file: path.join(out, 'prefecture', `${p.code}.json`)
     });
     sizes[p.code] = built.size;
@@ -255,7 +265,7 @@ const cityShort = (s) => { const t = s.replace(/[市区町村]$/, ''); return t 
     // 全國圖的離島框: 沖繩與奄美 ( 吐噶喇以南 ) 移到左上的日本海; 小笠原群島 ( 聟島、父島、母島列島 ) 放大四倍移到房總半島東南方.
     // 西之島、火山列島 ( 硫黄島 ) 不移、不框; 南鳥島、沖ノ鳥島本來就在範圍外
     inset: insetOf(albers, nation.tf, [
-      { box: [122, 24, 132, 28.8], to: [128.6, 45.6], name: '沖縄・奄美', en: 'Okinawa & Amami' },
+      { box: [122, 24, 132, 28.8], to: [123.6, 45.4], k: 1.25, name: '沖縄・奄美', en: 'Okinawa & Amami' },
       { box: [141.5, 26.3, 143, 28], to: [141.4, 34.9], k: 4, name: '小笠原諸島', en: 'Ogasawara Is.' },
       { box: [140.5, 24, 142.5, 26.2] },
       { box: [140.5, 26.3, 141.5, 28] }
@@ -267,5 +277,5 @@ const cityShort = (s) => { const t = s.replace(/[市区町村]$/, ''); return t 
   const total = Object.values(sizes).reduce((a, b) => a + b, 0);
   const top = Object.entries(sizes).filter(([k]) => k !== 'nation').sort((a, b) => b[1] - a[1]).slice(0, 3);
   for (const l of log) console.log(l);
-  console.log(`${units.length} units, ${Object.keys(cities).length} cities ( ${Object.values(cities).filter((c) => c.designated).length} designated ), takeshima ${take.area}km²; nation ${kb(sizes.nation)}; ${index.length} prefectures, largest ${top.map(([k, v]) => `${k} ${kb(v)}`).join(', ')}; total ${kb(total)}`);
+  console.log(`${units.length} units, ${Object.keys(cities).length} cities ( ${Object.values(cities).filter((c) => c.designated).length} designated ), ${PIECES.map((pc) => `${pc.extra} ${pc.area}km²`).join(', ')}; nation ${kb(sizes.nation)}; ${index.length} prefectures, largest ${top.map(([k, v]) => `${k} ${kb(v)}`).join(', ')}; total ${kb(total)}`);
 })().catch((e) => { console.error(e); process.exit(1); });

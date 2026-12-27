@@ -397,6 +397,13 @@ apply-region = (geo, r = {}) ->
   ins = if geo.inset-on => [].concat.apply [], geo.insets.map (.polys) else []
   base = if geo.inset-on => geo.base-main.filter (p) -> !geo.hide.has(p) else geo.base-main
   geo.main = base ++ ins ++ ext
+  # 離島框 ( frame ): 移過去的區塊外加一圈, 關掉的選用地區不算 ( 尖閣諸島關掉時先島諸島的框縮小 )
+  if geo.inset-on => for s in geo.insets
+    m = geo.W * 0.01
+    f = [Infinity, Infinity, -Infinity, -Infinity]
+    ps = s.polys ++ [].concat.apply [], s.opt.filter((o) -> r[o.extra] and geo.active[o.attach]).map (.polys)
+    each-point ps, (q) -> f := [f.0 <? q.0, f.1 <? q.1, f.2 >? q.0, f.3 >? q.1]
+    s.frame = [f.0 - m, f.1 - m, f.2 + m, f.3 + m]
   b = [Infinity, Infinity, -Infinity, -Infinity]
   each-point geo.main, (q) -> b := [b.0 <? q.0, b.1 <? q.1, b.2 >? q.0, b.3 >? q.1]
   if geo.inset-on => for s in geo.insets => b = [b.0 <? s.frame.0, b.1 <? s.frame.1, b.2 >? s.frame.2, b.3 >? s.frame.3]
@@ -475,6 +482,8 @@ mod = ({context, t, data, manager, cls}) ->
     pts = new Set!
     polys = []
     feats = []
+    # 框裡的選用地區 ( 尖閣諸島, 不在外框裡 ): 開啟時框才含它, 見 apply-region
+    opt = []
     hit = (p) ->
       c = bb [[p.0]]
       [cx, cy] = [(c.0 + c.2) / 2, (c.1 + c.3) / 2]
@@ -482,14 +491,16 @@ mod = ({context, t, data, manager, cls}) ->
       each-point [p], (q) -> pts.add q
       true
     for p in outline => if hit p => polys.push p
-    for f in towns ++ villages => if (f.polys.filter hit).length => feats.push f
+    for f in towns ++ villages
+      hs = f.polys.filter hit
+      if !hs.length => continue
+      feats.push f
+      if f.attach and f.level == \town => opt.push {extra: f.extra, attach: f.attach, polys: hs}
     if !pts.size => return null
     if !s.to => return {polys, hide: true}
-    g = bb polys
+    g = bb polys ++ [].concat.apply [], opt.map (.polys)
     [tx, ty] = sc s.to.0, s.to.1
-    m = W * 0.01
-    z = s.k or 1
-    {name: s.name, en: s.en, pts: Array.from(pts), polys, feats, gx: g.0, gy: g.1, tx, ty, k: z, frame: [tx - m, ty - m, tx + (g.2 - g.0) * z + m, ty + (g.3 - g.1) * z + m]}
+    {name: s.name, en: s.en, pts: Array.from(pts), polys, opt, feats, gx: g.0, gy: g.1, tx, ty, k: s.k or 1}
   ).filter -> it
   # 沒有 to 的: 開啟時不移, 也不算進範圍 ( 在範圍外, 跟南鳥島一樣被裁掉 )
   hide = new Set [].concat.apply [], insets.filter((.hide)).map (.polys)
@@ -647,6 +658,7 @@ mod = ({context, t, data, manager, cls}) ->
     region:
       northern: type: \boolean, default: false, desc: {en: "also draw the Northern Territories ( Shikotan and the five villages on Kunashiri and Iturup, under Russian administration ) as municipalities of Hokkaido", "zh-TW": "也畫出北方領土 ( 色丹島與國後、擇捉島上的六個村，俄羅斯管轄 )，是北海道的市區町村"}
       takeshima: type: \boolean, default: false, desc: {en: "also draw Takeshima ( Dokdo, under South Korean administration ), as part of Okinoshima Town, Shimane", "zh-TW": "也畫出竹島 ( 獨島，韓國管轄 )，併入島根縣隠岐の島町"}
+      senkaku: type: \boolean, default: true, desc: {en: "draw the Senkaku Islands ( under Japanese administration, also claimed by China and Taiwan as the Diaoyu Islands ), as part of Ishigaki City, Okinawa. On by default; turning it off also shrinks the Sakishima inset", "zh-TW": "畫出尖閣諸島 ( 日本管轄，中國與台灣稱釣魚臺列嶼並主張主權 )，併入沖繩縣石垣市。預設開；關掉時先島諸島的離島框也會縮小"}
     inset: type: \boolean, default: true, desc: {en: "move far-off islands into boxes in the empty corners, at the same scale ( Okinawa and Amami, the Ogasawara Islands on the nation map ), so the main islands get more room. Off: draw them where they are", "zh-TW": "把遠方的離島整塊移到地圖空白的角落並加框，比例不變 ( 全國圖的沖繩與奄美、小笠原群島 )，本土可以畫大一點。關掉時畫在實際位置"}
     attribution: type: \boolean, default: true, desc: {en: "show the map data source ( 国土数値情報, MLIT Japan ) at the bottom right. The data license ( CC BY 4.0 ) asks for this credit wherever the map is shown; turn it off only if you credit the source elsewhere", "zh-TW": "在右下角顯示圖資來源 ( 国土数値情報，日本國土交通省 )。圖資的授權 ( CC BY 4.0 ) 要求顯示地圖的地方註明來源；只有在其他地方已註明時才建議關掉"}
   }
@@ -664,7 +676,7 @@ mod = ({context, t, data, manager, cls}) ->
     cartogram: desc: {en: "how regions are distorted in cartogram mode", "zh-TW": "cartogram 模式下區塊的變形"}
     bubble: desc: {en: "the circles drawn in bubble mode, and the map under them", "zh-TW": "bubble 模式下的泡泡，以及底下的地圖"}
     label: desc: {en: "region names written on the map", "zh-TW": "標在地圖上的行政區名稱"}
-    region: desc: {en: "areas not drawn by default: the Northern Territories and Takeshima. Boundaries follow actual control; these options only change what is drawn and take no position on any territorial dispute. Please check the local rules before publishing maps", "zh-TW": "預設不畫的地區：北方領土、竹島。界線依實際控制繪製，這些選項只改變畫出的範圍，不代表對任何主權爭議的立場。發布地圖前請自行確認是否符合當地規定"}
+    region: desc: {en: "disputed areas: the Northern Territories and Takeshima ( not drawn by default ), the Senkaku Islands ( drawn by default ). Boundaries follow actual control; these options only change what is drawn and take no position on any territorial dispute. Please check the local rules before publishing maps", "zh-TW": "有主權爭議的地區：北方領土、竹島 ( 預設不畫 )，尖閣諸島 ( 預設照畫 )。界線依實際控制繪製，這些選項只改變畫出的範圍，不代表對任何主權爭議的立場。發布地圖前請自行確認是否符合當地規定"}
   # 上層 / 下層. 全國是都道府縣 / 市區町村; 縣圖是市區町村 / 區 ( 政令市以外是自己 )
   dimension: {
     town: {type: \N, name: (if national => "prefecture" else "city"), priority: 1}
@@ -877,7 +889,10 @@ mod = ({context, t, data, manager, cls}) ->
   local:
     # 選用的地區 ( region ) 有變: 重算 towns / villages 等, 關掉的單位藏起來. 有變時回傳 true
     region: ->
-      r = Object.fromEntries <[northern takeshima]>.map ~> [it, !!(@cfg.region or {})[it]]
+      # 尖閣諸島預設照畫, 其他預設不畫
+      r = Object.fromEntries <[northern takeshima senkaku]>.map ~>
+        v = (@cfg.region or {})[it]
+        [it, if it == \senkaku => v != false else !!v]
       # 立體與 cartogram 不移離島 ( 框在旋轉、變形後對不準 )
       r.inset = @cfg.inset != false and !@local.is3d! and @cfg.mode != \cartogram
       if JSON.stringify(r) == @geo.rkey => return false
@@ -1097,7 +1112,7 @@ mod = ({context, t, data, manager, cls}) ->
       ts = @geo.towns.filter ~> @local.expanded it
       if ts.length => ts else null
 
-    # 離島框的名稱: 更新文字節點 ( 多的藏起來 ), 傳回各名稱要的寬度 ( px, 含左右留白 )
+    # 離島框的名稱: 更新文字節點 ( 多的藏起來 ), 傳回各名稱要的寬、高 ( px, 含留白 )
     inset-names: (ins) ->
       @frame-name = @frame-name or []
       # 藏起來的節點量不到寬度, 量的時候先打開
@@ -1110,7 +1125,7 @@ mod = ({context, t, data, manager, cls}) ->
         t.setAttribute \dominant-baseline, \hanging
         t.setAttribute \fill, \#888
         t.style.display = ''
-        if t.textContent => t.getComputedTextLength! + 8 else 0
+        if t.textContent => [t.getComputedTextLength! + 8, t.getBBox!height + 4] else [0, 0]
       for t, i in @frame-name => if i >= ins.length => t.style.display = \none
       @g.inset.style.display = shown
       ws
@@ -1143,16 +1158,18 @@ mod = ({context, t, data, manager, cls}) ->
       if !is3d =>
         fit = (w, h) -> Math.min((box.width - 2 * pad) / w, (box.height - 2 * pad) / h) >? 0.01
         s = fit w, h
-        # 離島框要放得下名稱 ( px ): 框的右緣依縮放往右延, 地圖範圍跟著變寬, 縮放再重算幾次
+        # 離島框要放得下名稱 ( px ): 框的右緣依縮放往右延、上緣往上留出名稱的高度, 地圖範圍跟著變大, 縮放再重算幾次
         ins = if @geo.inset-on and !focus => @geo.insets else []
-        ws = @local.inset-names ins
-        grow = (s) -> ins.map (t, i) -> f = t.frame; [f.0, f.1, f.2 >? f.0 + ws[i] / s, f.3]
+        ns = @local.inset-names ins
+        grow = (s) -> ins.map (t, i) -> f = t.frame; [f.0, f.1 - ns[i].1 / s, f.2 >? f.0 + ns[i].0 / s, f.3]
         if ins.length =>
-          [x0, x1] = [cx - w / 2, cx + w / 2]
+          [x0, y0, x1, y1] = [cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2]
           for i from 0 til 6
-            r = x1
-            for f in grow s => r = r >? f.2
-            [cx, w] = [(x0 + r) / 2, r - x0]
+            [l, t] = [x1, y0]
+            for f in grow s
+              l = l >? f.2
+              t = t <? f.1
+            [cx, w, cy, h] = [(x0 + l) / 2, l - x0, (t + y1) / 2, y1 - t]
             s = fit w, h
         # 泡泡模式: 推開的泡泡可能超出地圖, 範圍要含泡泡. 泡泡大小是地圖單位,
         # 間距 ( px ) 用只看地圖時的縮放 ( ps ) 換算, 畫的時候也用它, 位置才一致
@@ -1390,11 +1407,12 @@ mod = ({context, t, data, manager, cls}) ->
         if cfg.label.fit and room and tw > room(f) =>
           n.label.style.display = \none
           continue
-        # 靠邊的名稱往內推, 不超出畫面被切掉
+        # 靠邊的名稱往內推, 不超出畫面被切掉 ( 放大到某個區塊時不推: 畫面外的區塊名稱會擠到邊上 )
         th = n.label.getBBox!height
         bw = @box.width
         bh = @box.height
-        p = [p.0 >? tw / 2 + 2 <? bw - tw / 2 - 2, p.1 >? th / 2 + 2 <? bh - th / 2 - 2]
+        if !@local.focus! =>
+          p = [p.0 >? tw / 2 + 2 <? bw - tw / 2 - 2, p.1 >? th / 2 + 2 <? bh - th / 2 - 2]
         list.push f
         drawn["l:#{f.code}"] = true
         if fresh "l:#{f.code}" =>

@@ -132,6 +132,7 @@ mctest.suite do
     * name: "prefecture:HK-bubble", block: {level: 'prefecture/hokkaido'}, config: {mode: \bubble}, data: \HK
     * name: "prefecture:HK-northern", block: {level: 'prefecture/01'}, config: {region: {northern: true}}, data: \HK
     * name: "prefecture:OK", block: {level: 'prefecture/沖縄県'}, data: \OK
+    * name: "prefecture:OK-senkaku-off", block: {level: 'prefecture/沖縄県'}, config: {region: {senkaku: false}}, data: \OK
     * name: "prefecture:KG", block: {level: 'prefecture/鹿児島'}, data: \KG
     * name: "prefecture:SM-takeshima", block: {level: 'prefecture/島根'}, config: {region: {takeshima: true}, village: {mode: \all}}, data: \SM
     * name: "prefecture:click", block: {level: 'prefecture/14'}, data: \KN, steps: [click('14100')]
