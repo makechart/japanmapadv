@@ -1,5 +1,12 @@
 # Change Logs
 
+## v0.0.4
+
+ - new region option `senkaku` ( on by default ): the Senkaku Islands are split out of Ishigaki City like Takeshima; turning it off also shrinks the Sakishima inset
+ - insets: frames fit the islands actually drawn and leave room above for the name; Okidaito is left out of the Daito inset ( which is now drawn at full scale ); the nation map's Okinawa & Amami inset is drawn 1.25x
+ - test: `prefecture:OK-senkaku-off`
+ - `palette` declares `inactive` rules for the editor: when regions are colored by value ( `color-by` value, or auto with a value field ) and not drawn as pies, the palette has no effect and the editor points to `heat.sequential` / `heat.diverging` instead
+
 ## v0.0.3
 
  - island insets ( new config `inset`, on by default ): far-off islands are moved, optionally rescaled, into empty corners with a named frame - nation ( Okinawa & Amami, Ogasawara; Iwo and Nishinoshima left out ), Tokyo ( Izu, Ogasawara ), Kagoshima ( Tokara & Amami ), Okinawa ( Sakishima, Daito ). Islands stay in place in the 3d and cartogram modes and when zoomed in
