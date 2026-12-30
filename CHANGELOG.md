@@ -1,5 +1,10 @@
 # Change Logs
 
+## v0.0.5
+
+ - the color bar's cell widens to fit its labels, so long ones ( a value with its unit, e.g. `9.03k人/km²` ) are no longer cut off on the right
+
+
 ## v0.0.4
 
  - new region option `senkaku` ( on by default ): the Senkaku Islands are split out of Ishigaki City like Takeshima; turning it off also shrinks the Sakishima inset
